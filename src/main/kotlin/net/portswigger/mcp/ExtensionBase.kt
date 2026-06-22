@@ -3,10 +3,17 @@ package net.portswigger.mcp
 import burp.api.montoya.BurpExtension
 import burp.api.montoya.MontoyaApi
 import net.portswigger.mcp.config.ConfigUi
+import net.portswigger.mcp.config.Dialogs
 import net.portswigger.mcp.config.McpConfig
 import net.portswigger.mcp.providers.ClaudeDesktopProvider
 import net.portswigger.mcp.providers.ManualProxyInstallerProvider
 import net.portswigger.mcp.providers.ProxyJarManager
+import net.portswigger.mcp.registry.ToolRegistry
+import net.portswigger.mcp.storage.GlobalToolStateStore
+import net.portswigger.mcp.storage.ProjectAnalyticsStore
+import net.portswigger.mcp.storage.ProjectHistoryStore
+import javax.swing.JOptionPane.INFORMATION_MESSAGE
+import javax.swing.SwingUtilities
 
 @Suppress("unused")
 class ExtensionBase : BurpExtension {
@@ -14,16 +21,41 @@ class ExtensionBase : BurpExtension {
     override fun initialize(api: MontoyaApi) {
         api.extension().setName("Burp MCP Server")
 
-        val config = McpConfig(api.persistence().extensionData(), api.logging())
-        val serverManager = KtorServerManager(api)
+        val projectStorage = api.persistence().extensionData()
+        val config = McpConfig(projectStorage, api.logging())
+        val globalToolStateStore = GlobalToolStateStore(api.persistence().preferences())
+        val historyStore = ProjectHistoryStore(projectStorage)
+        val analyticsStore = ProjectAnalyticsStore(projectStorage)
+        val registry = ToolRegistry(
+            globalStateStore = globalToolStateStore,
+            historyStore = historyStore,
+            analyticsStore = analyticsStore,
+            config = config,
+            logging = api.logging(),
+            storageWarningSink = { threshold ->
+                SwingUtilities.invokeLater {
+                    Dialogs.showMessageDialog(
+                        null,
+                        "MCP History stored size has crossed $threshold GiB. Full inputs and agent-visible outputs are stored in this Burp project.",
+                        INFORMATION_MESSAGE
+                    )
+                }
+            }
+        )
+        val serverManager = KtorServerManager(api) { registry }
 
         val proxyJarManager = ProxyJarManager(api.logging())
 
         val configUi = ConfigUi(
-            config = config, providers = listOf(
+            config = config,
+            providers = listOf(
                 ClaudeDesktopProvider(api.logging(), proxyJarManager),
                 ManualProxyInstallerProvider(api.logging(), proxyJarManager),
-            )
+            ),
+            registry = registry,
+            historyStore = historyStore,
+            analyticsStore = analyticsStore,
+            globalToolStateStore = globalToolStateStore
         )
 
         configUi.onEnabledToggled { enabled ->
