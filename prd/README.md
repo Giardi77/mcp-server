@@ -40,4 +40,4 @@ The source conversation was a grilling/design session. The decisions here are in
 
 ## Fork logistics
 
-GitHub fork created at <https://github.com/Giardi77/mcp-server>. The local repository has a `fork` remote pointing at that fork and keeps `origin` pointing at upstream PortSwigger. Implementation work should branch from the appropriate upstream baseline and push to the `fork` remote.
+GitHub fork created at <https://github.com/Giardi77/mcp-server>. The local repository has a `fork` remote pointing at that fork and keeps `origin` pointing at PortSwigger only as the upstream source. This fork is a standalone project: implementation work should be pushed to `fork`, and no pull request back to PortSwigger is planned or desired.

@@ -33,13 +33,18 @@ Status at PRD creation:
 
 - GitHub fork created at <https://github.com/Giardi77/mcp-server>.
 - Local remote `fork` points to `https://github.com/Giardi77/mcp-server.git`.
-- Local remote `origin` still points to `https://github.com/PortSwigger/mcp-server.git`.
+- Local remote `origin` still points to `https://github.com/PortSwigger/mcp-server.git` only as an upstream source.
+
+Fork policy:
+
+- This is a standalone fork, not a change intended for PortSwigger upstream.
+- Do not open pull requests back to PortSwigger.
+- Push implementation work to the `fork` remote.
 
 Remaining implementation setup:
 
-1. Create an implementation branch from the desired upstream baseline.
+1. Create an implementation branch from the desired fork/upstream baseline.
 2. Push implementation work to the `fork` remote.
-3. Do not start implementation directly on upstream `origin/main`.
 
 Acceptance:
 
