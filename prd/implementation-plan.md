@@ -2,7 +2,32 @@
 
 This plan is for handoff to implementation agents. Keep modules deep: callers should use small interfaces, with persistence/bridge/UI details hidden behind implementation modules.
 
+## PRD reference index
+
+Before implementation, read the component PRDs that match the phase you are taking. The phase summaries below are intentionally short; the linked PRDs contain the detailed decisions and edge cases.
+
+- [PRD overview](README.md)
+- [Glossary](glossary.md)
+- [Decision log](decisions.md)
+- [UI PRD](ui.md)
+- [Tool registry PRD](tool-registry.md)
+- [Provider bridge PRD](provider-bridge.md)
+- [Provider SDK PRD](provider-sdk.md)
+- [History and analytics PRD](history-and-analytics.md)
+- [Storage PRD](storage.md)
+- [Core tools output and pagination PRD](core-tools-output-and-pagination.md)
+- [Security and trust PRD](security.md)
+- [Documentation PRD](docs.md)
+- [Deferred Bambdas PRD](bambdas-deferred.md)
+
+If a phase summary conflicts with a component PRD, follow [Decision log](decisions.md) and the relevant component PRD.
+
 ## Phase 0 — Fork and branch setup
+
+Primary references:
+
+- [PRD overview](README.md)
+- [Decision log](decisions.md)
 
 Status at PRD creation:
 
@@ -21,6 +46,14 @@ Acceptance:
 - Implementation branch points at the fork remote.
 
 ## Phase 1 — Core domain modules
+
+Primary references:
+
+- [Glossary](glossary.md)
+- [Decision log](decisions.md)
+- [Tool registry PRD](tool-registry.md)
+- [Storage PRD](storage.md)
+- [History and analytics PRD](history-and-analytics.md)
 
 Create internal modules before changing UI heavily.
 
@@ -55,6 +88,12 @@ Acceptance:
 
 ## Phase 2 — Core output contract and pagination
 
+Primary references:
+
+- [Core tools output and pagination PRD](core-tools-output-and-pagination.md)
+- [Tool registry PRD](tool-registry.md)
+- [Security and trust PRD](security.md)
+
 Refactor core tools to return JSON objects as agent-visible text content.
 
 Rules:
@@ -73,6 +112,12 @@ Acceptance:
 - `count` above max is clamped with structured warning.
 
 ## Phase 3 — Project history and analytics storage
+
+Primary references:
+
+- [History and analytics PRD](history-and-analytics.md)
+- [Storage PRD](storage.md)
+- [Security and trust PRD](security.md)
 
 Implement project-contained History and lifetime analytics.
 
@@ -100,6 +145,14 @@ Acceptance:
 
 ## Phase 4 — Dashboard UI
 
+Primary references:
+
+- [UI PRD](ui.md)
+- [Tool registry PRD](tool-registry.md)
+- [Provider bridge PRD](provider-bridge.md)
+- [History and analytics PRD](history-and-analytics.md)
+- [Storage PRD](storage.md)
+
 Replace the existing single settings surface with a tabbed MCP suite tab.
 
 Dashboard contains:
@@ -120,6 +173,12 @@ Acceptance:
 - Provider states visible: pending, approved/live, approved/unavailable, revoked, rejected-tool rows.
 
 ## Phase 5 — History UI
+
+Primary references:
+
+- [UI PRD](ui.md)
+- [History and analytics PRD](history-and-analytics.md)
+- [Storage PRD](storage.md)
 
 History tab layout:
 
@@ -146,6 +205,14 @@ Acceptance:
 - Flush confirmation states lifetime analytics are not reset.
 
 ## Phase 6 — Provider bridge
+
+Primary references:
+
+- [Provider bridge PRD](provider-bridge.md)
+- [Provider SDK PRD](provider-sdk.md)
+- [Tool registry PRD](tool-registry.md)
+- [Security and trust PRD](security.md)
+- [Storage PRD](storage.md)
 
 Implement provider bridge as localhost WebSocket JSON-RPC 2.0.
 
@@ -175,6 +242,12 @@ Acceptance:
 
 ## Phase 7 — Provider SDK module
 
+Primary references:
+
+- [Provider SDK PRD](provider-sdk.md)
+- [Provider bridge PRD](provider-bridge.md)
+- [Security and trust PRD](security.md)
+
 Add a separate Gradle module for provider SDK.
 
 SDK decisions:
@@ -197,6 +270,15 @@ Acceptance:
 - If pending, provider can stay connected until approval.
 
 ## Phase 8 — Docs
+
+Primary references:
+
+- [Documentation PRD](docs.md)
+- [Core tools output and pagination PRD](core-tools-output-and-pagination.md)
+- [Provider SDK PRD](provider-sdk.md)
+- [History and analytics PRD](history-and-analytics.md)
+- [Security and trust PRD](security.md)
+- [Deferred Bambdas PRD](bambdas-deferred.md)
 
 Repo docs:
 
@@ -221,6 +303,17 @@ Acceptance:
 - In-app Docs tab works offline.
 
 ## Phase 9 — Verification strategy
+
+Primary references:
+
+- [Implementation decisions](decisions.md)
+- [Tool registry PRD](tool-registry.md)
+- [Core tools output and pagination PRD](core-tools-output-and-pagination.md)
+- [History and analytics PRD](history-and-analytics.md)
+- [Storage PRD](storage.md)
+- [Provider bridge PRD](provider-bridge.md)
+- [Provider SDK PRD](provider-sdk.md)
+- [UI PRD](ui.md)
 
 Tests should target module interfaces, not UI plumbing where possible.
 
