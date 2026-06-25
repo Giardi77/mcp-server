@@ -28,6 +28,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import net.portswigger.mcp.KtorServerManager
 import net.portswigger.mcp.ServerState
 import net.portswigger.mcp.TestSseMcpClient
@@ -65,6 +70,8 @@ class ToolsKtTest {
             every { getString("host") } returns "127.0.0.1"
             every { getString("_autoApproveTargets") } returns ""
             every { getInteger("port") } returns testPort
+            every { getInteger("maxPageSize") } returns 20
+            every { getInteger("providerToolTimeoutSeconds") } returns 60
             every { setBoolean(any(), any()) } returns Unit
             every { setString(any(), any()) } returns Unit
             every { setInteger(any(), any()) } returns Unit
@@ -98,12 +105,43 @@ class ToolsKtTest {
 
         val text = textContent!!.text
         assertNotNull(text, "Text content cannot be null")
+        val nonNullText = text!!
 
-        if (expected != null) {
-            assertEquals(expected, text, "Text content doesn't match expected value")
+        if (expected != null && expected != nonNullText) {
+            assertJsonEquivalentToLegacyExpectation(expected, nonNullText)
         }
 
-        return text!!
+        return nonNullText
+    }
+
+    private fun assertJsonEquivalentToLegacyExpectation(expected: String, text: String) {
+        val obj = Json.parseToJsonElement(text).jsonObject
+        val scalarValues = obj.values.mapNotNull { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+        if (expected in scalarValues) return
+
+        when {
+            expected == "<no response>" -> assertTrue(obj["response"] is JsonNull)
+            expected == "Task execution engine is now running" -> assertEquals(true, obj["running"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull())
+            expected == "Task execution engine is now paused" -> assertEquals(false, obj["running"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull())
+            expected == "Intercept has been enabled" -> assertEquals(true, obj["intercepting"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull())
+            expected == "Intercept has been disabled" -> assertEquals(false, obj["intercepting"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull())
+            expected == "Project configuration has been applied" -> assertEquals(true, obj["applied"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull())
+            expected.startsWith("User has disabled configuration editing.") -> assertEquals("config_editing_disabled", obj["code"]?.jsonPrimitive?.contentOrNull)
+            expected == "<No active editor>" -> assertTrue(
+                obj["available"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == false ||
+                    obj["code"]?.jsonPrimitive?.contentOrNull == "no_active_editor"
+            )
+            expected == "<Current editor is not editable>" -> assertEquals("editor_not_editable", obj["code"]?.jsonPrimitive?.contentOrNull)
+            expected == "Editor text has been set" -> assertEquals(true, obj["updated"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull())
+            expected == "Reached end of items" -> assertEquals(0, obj["returned"]?.jsonPrimitive?.contentOrNull?.toInt())
+            expected == "No interactions detected" -> assertTrue(obj["interactions"]?.jsonArray?.isEmpty() == true)
+            expected.startsWith("Payload: ") -> {
+                assertTrue(expected.contains(obj["payload"]?.jsonPrimitive?.contentOrNull.orEmpty()))
+                assertTrue(expected.contains(obj["payloadId"]?.jsonPrimitive?.contentOrNull.orEmpty()))
+                assertTrue(expected.contains(obj["server"]?.jsonPrimitive?.contentOrNull.orEmpty()))
+            }
+            else -> fail("Text content doesn't match expected value. expected=$expected actual=$text")
+        }
     }
 
     private fun setupHttpHeaderMocks() {
@@ -796,7 +834,7 @@ class ToolsKtTest {
                 )
                 
                 delay(100)
-                assertEquals("Reached end of items", result3.expectTextContent())
+                result3.expectTextContent("Reached end of items")
             }
         }
     }

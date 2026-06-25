@@ -1,27 +1,51 @@
 package net.portswigger.mcp.tools
 
 import burp.api.montoya.MontoyaApi
+import burp.api.montoya.core.BurpSuiteEdition
 import burp.api.montoya.burpsuite.TaskExecutionEngine.TaskExecutionEngineState.PAUSED
 import burp.api.montoya.burpsuite.TaskExecutionEngine.TaskExecutionEngineState.RUNNING
 import burp.api.montoya.collaborator.InteractionFilter
-import burp.api.montoya.core.BurpSuiteEdition
-import burp.api.montoya.http.HttpMode
 import burp.api.montoya.http.HttpService
+import burp.api.montoya.http.HttpMode
 import burp.api.montoya.http.message.HttpHeader
 import burp.api.montoya.http.message.requests.HttpRequest
-import io.modelcontextprotocol.kotlin.sdk.server.Server
+import io.modelcontextprotocol.kotlin.sdk.Tool
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
+import kotlinx.serialization.serializer
 import net.portswigger.mcp.config.McpConfig
+import net.portswigger.mcp.registry.ToolExecutionResult
+import net.portswigger.mcp.registry.ToolRegistry
+import net.portswigger.mcp.registry.asJson
+import net.portswigger.mcp.registry.jsonObjectOf
+import net.portswigger.mcp.schema.asInputSchema
 import net.portswigger.mcp.schema.toSerializableForm
 import net.portswigger.mcp.security.DataAccessSecurity
 import net.portswigger.mcp.security.DataAccessType
 import net.portswigger.mcp.security.HttpRequestSecurity
 import net.portswigger.mcp.security.filterConfigCredentials
-import java.awt.KeyboardFocusManager
+import java.awt.Frame
 import java.util.regex.Pattern
+import java.util.regex.PatternSyntaxException
 import javax.swing.JTextArea
+import kotlin.reflect.KClass
+
+private val toolsJson = Json {
+    encodeDefaults = true
+    ignoreUnknownKeys = true
+}
 
 private suspend fun checkDataAccessOrDeny(
     accessType: DataAccessType, config: McpConfig, api: MontoyaApi, logMessage: String
@@ -29,18 +53,8 @@ private suspend fun checkDataAccessOrDeny(
     val allowed = DataAccessSecurity.checkDataAccessPermission(accessType, config)
     if (!allowed) {
         api.logging().logToOutput("MCP $logMessage access denied")
-        return false
     }
-    api.logging().logToOutput("MCP $logMessage access granted")
-    return true
-}
-
-private fun truncateIfNeeded(serialized: String): String {
-    return if (serialized.length > 5000) {
-        serialized.substring(0, 5000) + "... (truncated)"
-    } else {
-        serialized
-    }
+    return allowed
 }
 
 private fun buildHttp2HeaderList(
@@ -48,23 +62,25 @@ private fun buildHttp2HeaderList(
 ): List<HttpHeader> {
     val orderedPseudoHeaderNames = listOf(":scheme", ":method", ":path", ":authority")
 
-    val fixedPseudoHeaders = LinkedHashMap<String, String>().apply {
-        orderedPseudoHeaderNames.forEach { name ->
-            val value = pseudoHeaders[name.removePrefix(":")] ?: pseudoHeaders[name]
-            if (value != null) {
-                put(name, value)
-            }
-        }
-
-        pseudoHeaders.forEach { (key, value) ->
-            val properKey = if (key.startsWith(":")) key else ":$key"
-            if (!containsKey(properKey)) {
-                put(properKey, value)
-            }
+    val orderedPseudoHeaders = linkedMapOf<String, String>()
+    orderedPseudoHeaderNames.forEach { name ->
+        val value = pseudoHeaders[name.removePrefix(":")] ?: pseudoHeaders[name]
+        if (value != null) {
+            orderedPseudoHeaders[name] = value
         }
     }
 
-    return (fixedPseudoHeaders + headers).map { HttpHeader.httpHeader(it.key.lowercase(), it.value) }
+    pseudoHeaders.forEach { (key, value) ->
+        val headerName = if (key.startsWith(":")) key else ":$key"
+        if (headerName !in orderedPseudoHeaders) {
+            orderedPseudoHeaders[headerName] = value
+        }
+    }
+
+    return buildList {
+        orderedPseudoHeaders.forEach { (key, value) -> add(HttpHeader.httpHeader(key, value)) }
+        headers.forEach { (key, value) -> add(HttpHeader.httpHeader(key.lowercase(), value)) }
+    }
 }
 
 /**
@@ -84,344 +100,322 @@ private fun buildHttp2HeaderList(
  * line is present, the entire content is treated as prelude.
  */
 internal fun normalizeHttpContent(content: String): String {
-    val preludeEnd = findPreludeEnd(content) ?: return normalizePrelude(content)
+    val preludeEnd = findPreludeEnd(content) ?: content.length
     return normalizePrelude(content.substring(0, preludeEnd)) + content.substring(preludeEnd)
 }
 
 private val BLANK_LINE_MARKERS = listOf(
-    "\r\n\r\n",         // actual CRLF blank line
-    "\n\n",              // actual LF blank line
-    "\\r\\n\\r\\n",     // literal CRLF blank line
-    "\\n\\n",            // literal LF blank line
+    "\r\n\r\n",
+    "\n\n",
+    "\\r\\n\\r\\n",
+    "\\n\\n",
 )
 
 private fun findPreludeEnd(content: String): Int? {
-    var bestStart = -1
-    var bestLen = 0
-    for (marker in BLANK_LINE_MARKERS) {
-        val idx = content.indexOf(marker)
-        if (idx >= 0 && (bestStart < 0 || idx < bestStart)) {
-            bestStart = idx
-            bestLen = marker.length
-        }
-    }
-    return if (bestStart < 0) null else bestStart + bestLen
+    return BLANK_LINE_MARKERS
+        .mapNotNull { marker -> content.indexOf(marker).takeIf { it >= 0 }?.let { it + marker.length } }
+        .minOrNull()
 }
 
 private fun normalizePrelude(prelude: String): String = prelude
-    .replace("\\r\\n", "\n")   // Literal \r\n escape sequences → LF
-    .replace("\\n", "\n")      // Remaining literal \n → LF
-    .replace("\\r", "")        // Remaining literal \r → remove
-    .replace("\r", "")          // Actual CR → remove
-    .replace("\n", "\r\n")      // All LF → proper CRLF
+    .replace("\\r\\n", "\n")
+    .replace("\\n", "\n")
+    .replace("\\r", "")
+    .replace("\r", "")
+    .replace("\n", "\r\n")
 
-fun Server.registerTools(api: MontoyaApi, config: McpConfig) {
-
-    mcpTool<SendHttp1Request>("Issues an HTTP/1.1 request and returns the response.") {
+fun ToolRegistry.registerCoreTools(api: MontoyaApi, config: McpConfig) {
+    coreTool<SendHttp1Request>("Output: {response:string|null}; denial: {allowed:false, code, reason}") {
         val allowed = runBlocking {
             HttpRequestSecurity.checkHttpRequestPermission(targetHostname, targetPort, config, content, api)
         }
         if (!allowed) {
             api.logging().logToOutput("MCP HTTP request denied: $targetHostname:$targetPort")
-            return@mcpTool "Send HTTP request denied by Burp Suite"
+            return@coreTool ToolExecutionResult.policyDenial("permission_denied", "Send HTTP request denied by Burp Suite")
         }
 
         api.logging().logToOutput("MCP HTTP/1.1 request: $targetHostname:$targetPort")
-
-        val fixedContent = normalizeHttpContent(content)
-
-        val request = HttpRequest.httpRequest(toMontoyaService(), fixedContent)
+        val request = HttpRequest.httpRequest(toMontoyaService(), normalizeHttpContent(content))
         val response = api.http().sendRequest(request)
-
-        response?.toString() ?: "<no response>"
+        ToolExecutionResult.success(jsonObjectOf("response" to (response?.toString()?.asJson() ?: JsonNull)))
     }
 
-    mcpTool<SendHttp2Request>("Issues an HTTP/2 request and returns the response. Do NOT pass headers to the body parameter.") {
+    coreTool<SendHttp2Request>("Output: {response:string|null}; denial: {allowed:false, code, reason}") {
         val http2RequestDisplay = buildString {
-            pseudoHeaders.forEach { (key, value) ->
-                val headerName = if (key.startsWith(":")) key else ":$key"
-                appendLine("$headerName: $value")
-            }
-            headers.forEach { (key, value) ->
-                appendLine("$key: $value")
-            }
+            pseudoHeaders.forEach { (key, value) -> appendLine("${if (key.startsWith(":")) key else ":$key"}: $value") }
+            headers.forEach { (key, value) -> appendLine("$key: $value") }
             if (requestBody.isNotBlank()) {
                 appendLine()
                 append(requestBody)
             }
         }
-
         val allowed = runBlocking {
             HttpRequestSecurity.checkHttpRequestPermission(targetHostname, targetPort, config, http2RequestDisplay, api)
         }
         if (!allowed) {
             api.logging().logToOutput("MCP HTTP request denied: $targetHostname:$targetPort")
-            return@mcpTool "Send HTTP request denied by Burp Suite"
+            return@coreTool ToolExecutionResult.policyDenial("permission_denied", "Send HTTP request denied by Burp Suite")
         }
 
         api.logging().logToOutput("MCP HTTP/2 request: $targetHostname:$targetPort")
-
-        val headerList = buildHttp2HeaderList(pseudoHeaders, headers)
-
-        val request = HttpRequest.http2Request(toMontoyaService(), headerList, requestBody)
+        val request = HttpRequest.http2Request(toMontoyaService(), buildHttp2HeaderList(pseudoHeaders, headers), requestBody)
         val response = api.http().sendRequest(request, HttpMode.HTTP_2)
-
-        response?.toString() ?: "<no response>"
+        ToolExecutionResult.success(jsonObjectOf("response" to (response?.toString()?.asJson() ?: JsonNull)))
     }
 
-    mcpTool<CreateRepeaterTab>("Creates an HTTP/1.1 Repeater tab with the specified raw HTTP request and optional tab name. Make sure to use carriage returns appropriately. Prefer create_repeater_tab_http2 for modern web targets that speak HTTP/2.") {
-        val fixedContent = normalizeHttpContent(content)
-        val request = HttpRequest.httpRequest(toMontoyaService(), fixedContent)
+    coreTool<CreateRepeaterTab>("Output: {created:boolean}") {
+        api.repeater().sendToRepeater(HttpRequest.httpRequest(toMontoyaService(), normalizeHttpContent(content)), tabName)
+        ToolExecutionResult.success(jsonObjectOf("created" to true.asJson()))
+    }
+
+    coreTool<CreateRepeaterTabHttp2>("Output: {created:boolean}") {
+        val request = HttpRequest.http2Request(toMontoyaService(), buildHttp2HeaderList(pseudoHeaders, headers), requestBody)
         api.repeater().sendToRepeater(request, tabName)
+        ToolExecutionResult.success(jsonObjectOf("created" to true.asJson()))
     }
 
-    mcpTool<CreateRepeaterTabHttp2>("Creates an HTTP/2 Repeater tab with the specified HTTP/2 request and optional tab name. Use this by default for modern web targets. Do NOT pass headers to the body parameter.") {
-        val headerList = buildHttp2HeaderList(pseudoHeaders, headers)
-        val request = HttpRequest.http2Request(toMontoyaService(), headerList, requestBody)
-        api.repeater().sendToRepeater(request, tabName)
+    coreTool<SendToIntruder>("Output: {sent:boolean}") {
+        api.intruder().sendToIntruder(HttpRequest.httpRequest(toMontoyaService(), normalizeHttpContent(content)), tabName)
+        ToolExecutionResult.success(jsonObjectOf("sent" to true.asJson()))
     }
 
-    mcpTool<SendToIntruder>("Sends an HTTP request to Intruder with the specified HTTP request and optional tab name. Make sure to use carriage returns appropriately.") {
-        val fixedContent = normalizeHttpContent(content)
-        val request = HttpRequest.httpRequest(toMontoyaService(), fixedContent)
-        api.intruder().sendToIntruder(request, tabName)
+    coreTool<UrlEncode>("Output: {encoded:string}") {
+        ToolExecutionResult.success(jsonObjectOf("encoded" to api.utilities().urlUtils().encode(content).asJson()))
     }
 
-    mcpTool<UrlEncode>("URL encodes the input string") {
-        api.utilities().urlUtils().encode(content)
+    coreTool<UrlDecode>("Output: {decoded:string}") {
+        ToolExecutionResult.success(jsonObjectOf("decoded" to api.utilities().urlUtils().decode(content).asJson()))
     }
 
-    mcpTool<UrlDecode>("URL decodes the input string") {
-        api.utilities().urlUtils().decode(content)
+    coreTool<Base64Encode>("Output: {encoded:string}") {
+        ToolExecutionResult.success(jsonObjectOf("encoded" to api.utilities().base64Utils().encodeToString(content).asJson()))
     }
 
-    mcpTool<Base64Encode>("Base64 encodes the input string") {
-        api.utilities().base64Utils().encodeToString(content)
+    coreTool<Base64Decode>("Output: {decoded:string}") {
+        ToolExecutionResult.success(jsonObjectOf("decoded" to api.utilities().base64Utils().decode(content).toString().asJson()))
     }
 
-    mcpTool<Base64Decode>("Base64 decodes the input string") {
-        api.utilities().base64Utils().decode(content).toString()
+    coreTool<GenerateRandomString>("Output: {value:string}") {
+        ToolExecutionResult.success(jsonObjectOf("value" to api.utilities().randomUtils().randomString(length, characterSet).asJson()))
     }
 
-    mcpTool<GenerateRandomString>("Generates a random string of specified length and character set") {
-        api.utilities().randomUtils().randomString(length, characterSet)
-    }
-
-    mcpTool(
-        "output_project_options",
-        "Outputs current project-level configuration in JSON format. You can use this to determine the schema for available config options."
-    ) {
+    namedCoreTool("output_project_options", "Output: {json:string}") {
         val json = api.burpSuite().exportProjectOptionsAsJson()
-        if (config.filterConfigCredentials) {
-            filterConfigCredentials(json)
-        } else {
-            json
-        }
+        ToolExecutionResult.success(jsonObjectOf("json" to (if (config.filterConfigCredentials) filterConfigCredentials(json) else json).asJson()))
     }
 
-    mcpTool(
-        "output_user_options",
-        "Outputs current user-level configuration in JSON format. You can use this to determine the schema for available config options."
-    ) {
+    namedCoreTool("output_user_options", "Output: {json:string}") {
         val json = api.burpSuite().exportUserOptionsAsJson()
-        if (config.filterConfigCredentials) {
-            filterConfigCredentials(json)
-        } else {
-            json
-        }
+        ToolExecutionResult.success(jsonObjectOf("json" to (if (config.filterConfigCredentials) filterConfigCredentials(json) else json).asJson()))
     }
 
-    val toolingDisabledMessage =
-        "User has disabled configuration editing. They can enable it in the MCP tab in Burp by selecting 'Enable tools that can edit your config'"
-
-    mcpTool<SetProjectOptions>("Sets project-level configuration in JSON format. This will be merged with existing configuration. Make sure to export before doing this, so you know what the schema is. Make sure the JSON has a top level 'user_options' object!") {
-        if (config.configEditingTooling) {
-            api.logging().logToOutput("Setting project-level configuration: $json")
-            api.burpSuite().importProjectOptionsFromJson(json)
-
-            "Project configuration has been applied"
-        } else {
-            toolingDisabledMessage
+    coreTool<SetProjectOptions>("Output: {applied:boolean}; denial: {allowed:false, code, reason}") {
+        if (!config.configEditingTooling) {
+            return@coreTool ToolExecutionResult.policyDenial("config_editing_disabled", "User has disabled configuration editing.")
         }
+        api.logging().logToOutput("Setting project-level configuration: $json")
+        api.burpSuite().importProjectOptionsFromJson(json)
+        ToolExecutionResult.success(jsonObjectOf("applied" to true.asJson()))
     }
 
-
-    mcpTool<SetUserOptions>("Sets user-level configuration in JSON format. This will be merged with existing configuration. Make sure to export before doing this, so you know what the schema is. Make sure the JSON has a top level 'project_options' object!") {
-        if (config.configEditingTooling) {
-            api.logging().logToOutput("Setting user-level configuration: $json")
-            api.burpSuite().importUserOptionsFromJson(json)
-
-            "User configuration has been applied"
-        } else {
-            toolingDisabledMessage
+    coreTool<SetUserOptions>("Output: {applied:boolean}; denial: {allowed:false, code, reason}") {
+        if (!config.configEditingTooling) {
+            return@coreTool ToolExecutionResult.policyDenial("config_editing_disabled", "User has disabled configuration editing.")
         }
+        api.logging().logToOutput("Setting user-level configuration: $json")
+        api.burpSuite().importUserOptionsFromJson(json)
+        ToolExecutionResult.success(jsonObjectOf("applied" to true.asJson()))
     }
 
     if (api.burpSuite().version().edition() == BurpSuiteEdition.PROFESSIONAL) {
-        mcpPaginatedTool<GetScannerIssues>("Displays information about issues identified by the scanner") {
-            api.siteMap().issues().asSequence().map { Json.encodeToString(it.toSerializableForm()) }
+        coreTool<GetScannerIssues>("Output page: {items,count,offset,returned,total,hasMore,warnings?}") {
+            paginate(api.siteMap().issues().map { toolsJson.encodeToJsonElement(it.toSerializableForm()) }, count, offset, config)
         }
 
         val collaboratorClient by lazy { api.collaborator().createClient() }
 
-        mcpTool<GenerateCollaboratorPayload>(
-            "Generates a Burp Collaborator payload URL for out-of-band (OOB) testing. " +
-            "Inject this payload into requests to detect server-side interactions (DNS lookups, HTTP requests, SMTP). " +
-            "Use get_collaborator_interactions with the returned payloadId to check for interactions."
-        ) {
+        coreTool<GenerateCollaboratorPayload>("Output: {payload:string, payloadId:string, server:string}") {
             api.logging().logToOutput("MCP generating Collaborator payload${customData?.let { " with custom data" } ?: ""}")
-
-            val payload = if (customData != null) {
-                collaboratorClient.generatePayload(customData)
-            } else {
-                collaboratorClient.generatePayload()
-            }
-
+            val payload = if (customData != null) collaboratorClient.generatePayload(customData) else collaboratorClient.generatePayload()
             val server = collaboratorClient.server()
-            "Payload: $payload\nPayload ID: ${payload.id()}\nCollaborator server: ${server.address()}"
+            ToolExecutionResult.success(buildJsonObject {
+                put("payload", payload.toString())
+                put("payloadId", payload.id().toString())
+                put("server", server.address())
+            })
         }
 
-        mcpTool<GetCollaboratorInteractions>(
-            "Polls Burp Collaborator for out-of-band interactions (DNS, HTTP, SMTP). " +
-            "Optionally filter by payloadId from generate_collaborator_payload. " +
-            "Returns interaction details including type, timestamp, client IP, and protocol-specific data."
-        ) {
+        coreTool<GetCollaboratorInteractions>("Output: {interactions:array}") {
             api.logging().logToOutput("MCP polling Collaborator interactions${payloadId?.let { " for payload: $it" } ?: ""}")
-
             val interactions = if (payloadId != null) {
                 collaboratorClient.getInteractions(InteractionFilter.interactionIdFilter(payloadId))
             } else {
                 collaboratorClient.getAllInteractions()
             }
-
-            if (interactions.isEmpty()) {
-                "No interactions detected"
-            } else {
-                interactions.joinToString("\n\n") {
-                    Json.encodeToString(it.toSerializableForm())
-                }
-            }
+            ToolExecutionResult.success(jsonObjectOf("interactions" to toolsJson.encodeToJsonElement(interactions.map { it.toSerializableForm() })))
         }
     }
 
-    mcpPaginatedTool<GetProxyHttpHistory>("Displays items within the proxy HTTP history") {
-        val allowed = runBlocking {
-            checkDataAccessOrDeny(DataAccessType.HTTP_HISTORY, config, api, "HTTP history")
+    coreTool<GetProxyHttpHistory>("Output page: {items,count,offset,returned,total,hasMore,warnings?}; denial: {allowed:false, code, reason}") {
+        if (!runBlocking { checkDataAccessOrDeny(DataAccessType.HTTP_HISTORY, config, api, "HTTP history") }) {
+            return@coreTool dataAccessDenied("HTTP history")
         }
-        if (!allowed) {
-            return@mcpPaginatedTool sequenceOf("HTTP history access denied by Burp Suite")
-        }
-
-        api.proxy().history().asSequence().map { truncateIfNeeded(Json.encodeToString(it.toSerializableForm())) }
+        paginate(api.proxy().history().map { toolsJson.encodeToJsonElement(it.toSerializableForm()) }, count, offset, config)
     }
 
-    mcpPaginatedTool<GetProxyHttpHistoryRegex>("Displays items matching a specified regex within the proxy HTTP history") {
-        val allowed = runBlocking {
-            checkDataAccessOrDeny(DataAccessType.HTTP_HISTORY, config, api, "HTTP history")
+    coreTool<GetProxyHttpHistoryRegex>("Output page: {items,count,offset,returned,total,hasMore,warnings?}; invalid regex is error") {
+        if (!runBlocking { checkDataAccessOrDeny(DataAccessType.HTTP_HISTORY, config, api, "HTTP history") }) {
+            return@coreTool dataAccessDenied("HTTP history")
         }
-        if (!allowed) {
-            return@mcpPaginatedTool sequenceOf("HTTP history access denied by Burp Suite")
-        }
-
-        val compiledRegex = Pattern.compile(regex)
-        api.proxy().history { it.contains(compiledRegex) }.asSequence()
-            .map { truncateIfNeeded(Json.encodeToString(it.toSerializableForm())) }
+        val compiledRegex = compileRegexOrError(regex) ?: return@coreTool invalidRegex()
+        paginate(api.proxy().history { it.contains(compiledRegex) }.map { toolsJson.encodeToJsonElement(it.toSerializableForm()) }, count, offset, config)
     }
 
-    mcpPaginatedTool<GetOrganizerItems>("Displays items within the Organizer tab") {
-        val allowed = runBlocking {
-            checkDataAccessOrDeny(DataAccessType.ORGANIZER, config, api, "Organizer")
+    coreTool<GetOrganizerItems>("Output page: {items,count,offset,returned,total,hasMore,warnings?}; denial: {allowed:false, code, reason}") {
+        if (!runBlocking { checkDataAccessOrDeny(DataAccessType.ORGANIZER, config, api, "Organizer") }) {
+            return@coreTool dataAccessDenied("Organizer access")
         }
-        if (!allowed) {
-            return@mcpPaginatedTool sequenceOf("Organizer access denied by Burp Suite")
-        }
-
-        api.organizer().items().asSequence().map { truncateIfNeeded(Json.encodeToString(it.toSerializableForm())) }
+        paginate(api.organizer().items().map { toolsJson.encodeToJsonElement(it.toSerializableForm()) }, count, offset, config)
     }
 
-    mcpPaginatedTool<GetOrganizerItemsRegex>("Displays items matching a specified regex within the Organizer tab") {
-        val allowed = runBlocking {
-            checkDataAccessOrDeny(DataAccessType.ORGANIZER, config, api, "Organizer")
+    coreTool<GetOrganizerItemsRegex>("Output page: {items,count,offset,returned,total,hasMore,warnings?}; invalid regex is error") {
+        if (!runBlocking { checkDataAccessOrDeny(DataAccessType.ORGANIZER, config, api, "Organizer") }) {
+            return@coreTool dataAccessDenied("Organizer access")
         }
-        if (!allowed) {
-            return@mcpPaginatedTool sequenceOf("Organizer access denied by Burp Suite")
-        }
-
-        val compiledRegex = Pattern.compile(regex)
-        api.organizer().items { it.contains(compiledRegex) }.asSequence()
-            .map { truncateIfNeeded(Json.encodeToString(it.toSerializableForm())) }
+        val compiledRegex = compileRegexOrError(regex) ?: return@coreTool invalidRegex()
+        paginate(api.organizer().items { it.contains(compiledRegex) }.map { toolsJson.encodeToJsonElement(it.toSerializableForm()) }, count, offset, config)
     }
 
-    mcpPaginatedTool<GetProxyWebsocketHistory>("Displays items within the proxy WebSocket history") {
-        val allowed = runBlocking {
-            checkDataAccessOrDeny(DataAccessType.WEBSOCKET_HISTORY, config, api, "WebSocket history")
+    coreTool<GetProxyWebsocketHistory>("Output page: {items,count,offset,returned,total,hasMore,warnings?}; denial: {allowed:false, code, reason}") {
+        if (!runBlocking { checkDataAccessOrDeny(DataAccessType.WEBSOCKET_HISTORY, config, api, "WebSocket history") }) {
+            return@coreTool dataAccessDenied("WebSocket history")
         }
-        if (!allowed) {
-            return@mcpPaginatedTool sequenceOf("WebSocket history access denied by Burp Suite")
-        }
-
-        api.proxy().webSocketHistory().asSequence()
-            .map { truncateIfNeeded(Json.encodeToString(it.toSerializableForm())) }
+        paginate(api.proxy().webSocketHistory().map { toolsJson.encodeToJsonElement(it.toSerializableForm()) }, count, offset, config)
     }
 
-    mcpPaginatedTool<GetProxyWebsocketHistoryRegex>("Displays items matching a specified regex within the proxy WebSocket history") {
-        val allowed = runBlocking {
-            checkDataAccessOrDeny(DataAccessType.WEBSOCKET_HISTORY, config, api, "WebSocket history")
+    coreTool<GetProxyWebsocketHistoryRegex>("Output page: {items,count,offset,returned,total,hasMore,warnings?}; invalid regex is error") {
+        if (!runBlocking { checkDataAccessOrDeny(DataAccessType.WEBSOCKET_HISTORY, config, api, "WebSocket history") }) {
+            return@coreTool dataAccessDenied("WebSocket history")
         }
-        if (!allowed) {
-            return@mcpPaginatedTool sequenceOf("WebSocket history access denied by Burp Suite")
-        }
-
-        val compiledRegex = Pattern.compile(regex)
-        api.proxy().webSocketHistory { it.contains(compiledRegex) }.asSequence()
-            .map { truncateIfNeeded(Json.encodeToString(it.toSerializableForm())) }
+        val compiledRegex = compileRegexOrError(regex) ?: return@coreTool invalidRegex()
+        paginate(api.proxy().webSocketHistory { it.contains(compiledRegex) }.map { toolsJson.encodeToJsonElement(it.toSerializableForm()) }, count, offset, config)
     }
 
-    mcpTool<SetTaskExecutionEngineState>("Sets the state of Burp's task execution engine (paused or unpaused)") {
+    coreTool<SetTaskExecutionEngineState>("Output: {running:boolean}") {
         api.burpSuite().taskExecutionEngine().state = if (running) RUNNING else PAUSED
-
-        "Task execution engine is now ${if (running) "running" else "paused"}"
+        ToolExecutionResult.success(jsonObjectOf("running" to running.asJson()))
     }
 
-    mcpTool<SetProxyInterceptState>("Enables or disables Burp Proxy Intercept") {
-        if (intercepting) {
-            api.proxy().enableIntercept()
-        } else {
-            api.proxy().disableIntercept()
-        }
-
-        "Intercept has been ${if (intercepting) "enabled" else "disabled"}"
+    coreTool<SetProxyInterceptState>("Output: {intercepting:boolean}") {
+        if (intercepting) api.proxy().enableIntercept() else api.proxy().disableIntercept()
+        ToolExecutionResult.success(jsonObjectOf("intercepting" to intercepting.asJson()))
     }
 
-    mcpTool("get_active_editor_contents", "Outputs the contents of the user's active message editor") {
-        getActiveEditor(api)?.text ?: "<No active editor>"
+    namedCoreTool("get_active_editor_contents", "Output: {available:boolean, text:string|null}") {
+        val editor = getActiveEditor(api)
+        ToolExecutionResult.success(jsonObjectOf("available" to (editor != null).asJson(), "text" to (editor?.text?.asJson() ?: JsonNull)))
     }
 
-    mcpTool<SetActiveEditorContents>("Sets the content of the user's active message editor") {
-        val editor = getActiveEditor(api) ?: return@mcpTool "<No active editor>"
-
+    coreTool<SetActiveEditorContents>("Output: {updated:boolean, code?, reason?}") {
+        val editor = getActiveEditor(api) ?: return@coreTool ToolExecutionResult.success(buildJsonObject {
+            put("updated", false)
+            put("code", "no_active_editor")
+            put("reason", "No active editor")
+        })
         if (!editor.isEditable) {
-            return@mcpTool "<Current editor is not editable>"
+            return@coreTool ToolExecutionResult.success(buildJsonObject {
+                put("updated", false)
+                put("code", "editor_not_editable")
+                put("reason", "Current editor is not editable")
+            })
         }
-
         editor.text = text
-
-        "Editor text has been set"
+        ToolExecutionResult.success(jsonObjectOf("updated" to true.asJson()))
     }
 }
 
+@OptIn(InternalSerializationApi::class)
+private inline fun <reified I : Any> ToolRegistry.coreTool(
+    description: String,
+    crossinline execute: suspend I.() -> ToolExecutionResult
+) {
+    val toolName = I::class.simpleName?.toLowerSnakeCase() ?: error("Couldn't find name for ${I::class}")
+    val input = I::class.asInputSchema()
+    registerCoreTool(toolName, description, input, input.toJsonSchema()) { arguments ->
+        val decoded = toolsJson.decodeFromJsonElement(I::class.serializer(), arguments)
+        execute(decoded)
+    }
+}
+
+private fun ToolRegistry.namedCoreTool(
+    name: String,
+    description: String,
+    execute: suspend () -> ToolExecutionResult
+) {
+    registerCoreTool(name, description, Tool.Input(), Tool.Input().toJsonSchema()) { execute() }
+}
+
+private fun Tool.Input.toJsonSchema(): JsonObject = buildJsonObject {
+    put("type", "object")
+    put("properties", properties ?: JsonObject(emptyMap()))
+    put("required", JsonArray((required ?: emptyList()).map { JsonPrimitive(it) }))
+}
+
+private fun paginate(items: List<JsonElement>, requestedCount: Int, offset: Int, config: McpConfig): ToolExecutionResult {
+    if (offset < 0) return ToolExecutionResult.technicalFailure("Invalid pagination offset", "invalid_pagination")
+    if (requestedCount <= 0) return ToolExecutionResult.technicalFailure("Invalid pagination count", "invalid_pagination")
+    val maxPageSize = config.maxPageSize.coerceAtLeast(1)
+    val effectiveCount = requestedCount.coerceAtMost(maxPageSize)
+    val total = items.size
+    val page = if (offset >= total) emptyList() else items.drop(offset).take(effectiveCount)
+    return ToolExecutionResult.success(buildJsonObject {
+        put("items", JsonArray(page))
+        put("count", effectiveCount)
+        put("offset", offset)
+        put("returned", page.size)
+        put("total", total)
+        put("hasMore", offset + page.size < total)
+        if (requestedCount > maxPageSize) {
+            put("warnings", buildJsonArray {
+                add(buildJsonObject {
+                    put("code", "max_page_size_exceeded")
+                    put("message", "Requested count exceeded maxPageSize")
+                })
+            })
+        }
+    })
+}
+
+private fun compileRegexOrError(regex: String): Pattern? = try {
+    Pattern.compile(regex)
+} catch (_: PatternSyntaxException) {
+    null
+}
+
+private fun invalidRegex(): ToolExecutionResult = ToolExecutionResult.technicalFailure("Invalid regex", "invalid_regex")
+
+private fun dataAccessDenied(resourceName: String): ToolExecutionResult =
+    ToolExecutionResult.policyDenial("data_access_denied", "$resourceName access denied by Burp Suite")
+
 fun getActiveEditor(api: MontoyaApi): JTextArea? {
     val frame = api.userInterface().swingUtils().suiteFrame()
+    val focusOwner = frame.focusOwner ?: return null
 
-    val focusManager = KeyboardFocusManager.getCurrentKeyboardFocusManager()
-    val permanentFocusOwner = focusManager.permanentFocusOwner
+    return when {
+        focusOwner is JTextArea -> focusOwner
+        focusOwner.parent is JTextArea -> focusOwner.parent as JTextArea
+        focusOwner.parent?.parent is JTextArea -> focusOwner.parent.parent as JTextArea
+        else -> Frame.getFrames().asSequence()
+            .flatMap { it.allComponents().asSequence() }
+            .filterIsInstance<JTextArea>()
+            .firstOrNull { it.hasFocus() || it.isFocusOwner }
+    }
+}
 
-    val isInBurpWindow = generateSequence(permanentFocusOwner) { it.parent }.any { it == frame }
-
-    return if (isInBurpWindow && permanentFocusOwner is JTextArea) {
-        permanentFocusOwner
-    } else {
-        null
+private fun java.awt.Container.allComponents(): List<java.awt.Component> = buildList {
+    for (component in components) {
+        add(component)
+        if (component is java.awt.Container) addAll(component.allComponents())
     }
 }
 
@@ -429,8 +423,6 @@ interface HttpServiceParams {
     val targetHostname: String
     val targetPort: Int
     val usesHttps: Boolean
-
-    fun toMontoyaService(): HttpService = HttpService.httpService(targetHostname, targetPort, usesHttps)
 }
 
 @Serializable
@@ -511,26 +503,25 @@ data class SetProxyInterceptState(val intercepting: Boolean)
 data class SetActiveEditorContents(val text: String)
 
 @Serializable
-data class GetScannerIssues(override val count: Int, override val offset: Int) : Paginated
+data class GetScannerIssues(val count: Int, val offset: Int)
 
 @Serializable
-data class GetProxyHttpHistory(override val count: Int, override val offset: Int) : Paginated
+data class GetProxyHttpHistory(val count: Int, val offset: Int)
 
 @Serializable
-data class GetProxyHttpHistoryRegex(val regex: String, override val count: Int, override val offset: Int) : Paginated
+data class GetProxyHttpHistoryRegex(val regex: String, val count: Int, val offset: Int)
 
 @Serializable
-data class GetOrganizerItems(override val count: Int, override val offset: Int) : Paginated
+data class GetOrganizerItems(val count: Int, val offset: Int)
 
 @Serializable
-data class GetOrganizerItemsRegex(val regex: String, override val count: Int, override val offset: Int) : Paginated
+data class GetOrganizerItemsRegex(val regex: String, val count: Int, val offset: Int)
 
 @Serializable
-data class GetProxyWebsocketHistory(override val count: Int, override val offset: Int) : Paginated
+data class GetProxyWebsocketHistory(val count: Int, val offset: Int)
 
 @Serializable
-data class GetProxyWebsocketHistoryRegex(val regex: String, override val count: Int, override val offset: Int) :
-    Paginated
+data class GetProxyWebsocketHistoryRegex(val regex: String, val count: Int, val offset: Int)
 
 @Serializable
 data class GenerateCollaboratorPayload(
@@ -541,3 +532,13 @@ data class GenerateCollaboratorPayload(
 data class GetCollaboratorInteractions(
     val payloadId: String? = null
 )
+
+fun HttpServiceParams.toMontoyaService(): HttpService = HttpService.httpService(targetHostname, targetPort, usesHttps)
+
+fun String.toLowerSnakeCase(): String {
+    return this
+        .replace(Regex("([a-z0-9])([A-Z])"), "$1_$2")
+        .replace(Regex("([A-Z])([A-Z][a-z])"), "$1_$2")
+        .replace(Regex("[\\s-]+"), "_")
+        .lowercase()
+}
